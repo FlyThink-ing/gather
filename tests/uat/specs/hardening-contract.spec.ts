@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test, expect } from '@playwright/test';
 import ts from 'typescript';
-import { actualDays, taskCalendarDate, taskPlanDays, taskResumeExtension, taskScheduleExtension, taskTimingState, taskWeekends } from '../../../src/lib/workload';
+import { actualDays, dailyCappedWorkHours, taskCalendarDate, taskPlanDays, taskResumeExtension, taskScheduleExtension, taskTimingState, taskWeekends } from '../../../src/lib/workload';
 
 const root = path.resolve(process.env.UAT_CONTRACT_ROOT || process.cwd());
 const read = (relative: string) => fs.readFileSync(path.join(root, relative), 'utf8');
@@ -48,6 +48,20 @@ test('实际投入可累计跨闰日和长跨度的日期，跳过中间没有�
   const long = { started_at: '2000-01-01T00:00:00+08:00', ended_at: '2400-01-01T00:00:00+08:00', voided_at: null };
   expect(actualDays([year, leap], false)).toBe(5);
   expect(actualDays([year, long, leap], false)).toBe(146098);
+});
+
+test('交付工时按北京时间自然日封顶，跨午夜按实际时长拆分', () => {
+  const morning = { started_at: '2026-11-27T01:00:00Z', ended_at: '2026-11-27T04:00:00Z', voided_at: null };
+  const evening = { started_at: '2026-11-27T05:00:00Z', ended_at: '2026-11-27T15:00:00Z', voided_at: null };
+  const overnight = { started_at: '2026-11-27T15:00:00Z', ended_at: '2026-11-27T17:00:00Z', voided_at: null };
+  expect(dailyCappedWorkHours([morning, evening])).toBe(8);
+  expect(dailyCappedWorkHours([overnight])).toBe(2);
+  expect(dailyCappedWorkHours([morning, evening, overnight])).toBe(9);
+  expect(dailyCappedWorkHours([
+    { ...morning, ended_at: null },
+    { ...morning, voided_at: '2026-11-27T05:00:00Z' },
+    { ...morning, ended_at: '2026-11-27T00:00:00Z' },
+  ])).toBe(0);
 });
 
 test('挂起排除逾期，到期前挂起且跨天恢复才顺延', () => {

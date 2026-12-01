@@ -2,6 +2,8 @@
 import { PRIORITY_WEIGHT, type Task, type WorkSegment } from './types';
 
 const DAY_MS = 86_400_000;
+const HOUR_MS = 3_600_000;
+export const HOURS_PER_PERSON_DAY = 8;
 const taskDateFormat = new Intl.DateTimeFormat('sv-SE', { dateStyle: 'short', timeZone: 'Asia/Shanghai' });
 
 export const taskCalendarDate = (time: string | Date = new Date()): string => taskDateFormat.format(new Date(time));
@@ -66,10 +68,33 @@ export function projectActualCycleDays(
 
 export function formatEffort(hours: number): string {
   const safe = Number.isFinite(hours) ? Math.max(0, hours) : 0;
-  return `${safe.toFixed(1)} 小时 / ${(safe / 8).toFixed(1)} 人天`;
+  return `${safe.toFixed(1)} 小时 / ${(safe / HOURS_PER_PERSON_DAY).toFixed(1)} 人天`;
 }
 
 type WorkDaySegment = Pick<WorkSegment, 'started_at' | 'ended_at' | 'voided_at'>;
+
+/** 交付评分的有效工时，每项任务在同一北京时间自然日最多计一个人天。 */
+export function dailyCappedWorkHours(segments: readonly WorkDaySegment[]): number {
+  const millisecondsByDay = new Map<number, number>();
+  for (const segment of segments) {
+    if (!segment.ended_at || segment.voided_at) continue;
+    const start = Date.parse(segment.started_at);
+    const end = Date.parse(segment.ended_at);
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue;
+
+    const firstDay = Date.parse(`${taskCalendarDate(new Date(start))}T00:00:00+08:00`);
+    for (let day = firstDay; day < end; day += DAY_MS) {
+      const duration = Math.min(end, day + DAY_MS) - Math.max(start, day);
+      millisecondsByDay.set(day, (millisecondsByDay.get(day) ?? 0) + duration);
+    }
+  }
+
+  let hours = 0;
+  for (const milliseconds of millisecondsByDay.values()) {
+    hours += Math.min(milliseconds / HOUR_MS, HOURS_PER_PERSON_DAY);
+  }
+  return hours;
+}
 
 /** 实际投入天数：合并工时段覆盖的自然日区间，首尾均计入。 */
 export function actualDays(segments: WorkDaySegment[], includeOpen = true): number {

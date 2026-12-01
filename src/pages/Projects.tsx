@@ -16,7 +16,7 @@ import {
   UserCheck,
 } from 'lucide-react';
 import { supabase } from '../lib/supabase';
-import { projectCompletionMessage, testingFeaturesEnabled } from '../lib/testingFeatures';
+import { projectCompletionFeedback, testingFeaturesEnabled } from '../lib/testingFeatures';
 import { useAuth } from '../context/AuthContext';
 import PageHeader from '../components/PageHeader';
 import Modal, { inputCls, labelCls, btnPrimary, btnGhost } from '../components/Modal';
@@ -67,7 +67,7 @@ export default function Projects() {
   const [saving, setSaving] = useState(false);
   const [forceFor, setForceFor] = useState<ProjectSummary | null>(null);
   const [forceReason, setForceReason] = useState('');
-  const [forceErr, setForceErr] = useState('');
+  const [forceFeedback, setForceFeedback] = useState<ReturnType<typeof projectCompletionFeedback> | null>(null);
   const [completingId, setCompletingId] = useState<string | null>(null);
   const [adminEditReason, setAdminEditReason] = useState('');
   const [governing, setGoverning] = useState<ProjectSummary | null>(null);
@@ -180,20 +180,20 @@ export default function Projects() {
     });
     setCompletingId(null);
     if (error) {
-      const message = projectCompletionMessage(error.message);
-      if (force) return setForceErr(message);
-      if (role === 'admin') {
+      const feedback = projectCompletionFeedback(error.message);
+      if (force) return setForceFeedback(feedback);
+      if (role === 'admin' && feedback.canForce) {
         setForceFor(p);
         setForceReason('');
-        setForceErr(message);
+        setForceFeedback(feedback);
       } else {
-        setNotice(message);
+        setNotice(feedback.message);
       }
       return;
     }
     setForceFor(null);
     setForceReason('');
-    setForceErr('');
+    setForceFeedback(null);
     load();
   };
 
@@ -391,10 +391,12 @@ export default function Projects() {
 
       <Modal title="管理员强制完成项目" open={forceFor !== null} onClose={() => setForceFor(null)}>
         <div className="space-y-4">
-          <div className="rounded-xl border border-red-500/25 bg-red-500/10 p-3 text-sm text-red-700 dark:text-red-300">
-            <div className="flex items-center gap-2 font-medium"><ShieldAlert size={16} /> 当前项目存在阻断项</div>
-            <p className="mt-1 leading-6">{forceErr}</p>
-          </div>
+          {forceFeedback && (
+            <div className="rounded-xl border border-red-500/25 bg-red-500/10 p-3 text-sm text-red-700 dark:text-red-300">
+              <div className="flex items-center gap-2 font-medium"><AlertTriangle size={16} /> {forceFeedback.title}</div>
+              <p className="mt-1 leading-6">{forceFeedback.message}</p>
+            </div>
+          )}
           <div>
             <label className={labelCls}>强制完成原因 <span className="text-red-500">*</span></label>
             <textarea className={`${inputCls} h-28 resize-none`} maxLength={2000} value={forceReason} onChange={(e) => setForceReason(e.target.value)} placeholder="说明负责人离职、系统异常或其他必须代办的原因；该内容会写入项目审计。" />

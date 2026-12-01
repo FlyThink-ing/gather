@@ -17,7 +17,7 @@ import {
   Users,
 } from 'lucide-react';
 import { supabase } from '../lib/supabase';
-import { projectCompletionMessage, taskStatusLabel, testingFeaturesEnabled } from '../lib/testingFeatures';
+import { projectCompletionFeedback, taskStatusLabel, testingFeaturesEnabled } from '../lib/testingFeatures';
 import { useAuth } from '../context/AuthContext';
 import PageHeader from '../components/PageHeader';
 import Modal, { btnGhost, inputCls, labelCls } from '../components/Modal';
@@ -33,6 +33,18 @@ import {
 const pct = (value: number | null) => value == null ? '—' : `${value}%`;
 const numberValue = (value: number | null | undefined) => value == null ? '—' : String(value);
 
+interface TaskMetricData {
+  label: string;
+  value: number;
+  tone: string;
+  hint?: string;
+}
+
+interface ProjectTaskMetric extends TaskMetricData {
+  filters: Record<string, string>;
+  testingOnly?: boolean;
+}
+
 export default function ProjectDetail() {
   const { id = '' } = useParams();
   const [searchParams] = useSearchParams();
@@ -46,7 +58,7 @@ export default function ProjectDetail() {
   const [completing, setCompleting] = useState(false);
   const [forceOpen, setForceOpen] = useState(false);
   const [forceReason, setForceReason] = useState('');
-  const [forceErr, setForceErr] = useState('');
+  const [forceFeedback, setForceFeedback] = useState<ReturnType<typeof projectCompletionFeedback> | null>(null);
   const [noTestOpen, setNoTestOpen] = useState(false);
   const [noTestReason, setNoTestReason] = useState('');
   const [noTestUrl, setNoTestUrl] = useState('');
@@ -103,6 +115,7 @@ export default function ProjectDetail() {
 
   const complete = async (force = false) => {
     if (!data) return;
+    setError('');
     setCompleting(true);
     const { error: completeError } = await supabase.rpc('complete_project', {
       p_project_id: data.id,
@@ -111,18 +124,21 @@ export default function ProjectDetail() {
     });
     setCompleting(false);
     if (completeError) {
-      const message = projectCompletionMessage(completeError.message);
-      if (role === 'admin') {
-        setForceErr(message);
+      const feedback = projectCompletionFeedback(completeError.message);
+      if (force) {
+        setForceFeedback(feedback);
+      } else if (role === 'admin' && feedback.canForce) {
+        setForceFeedback(feedback);
+        setForceReason('');
         setForceOpen(true);
       } else {
-        setError(message);
+        setError(feedback.message);
       }
       return;
     }
     setForceOpen(false);
     setForceReason('');
-    setForceErr('');
+    setForceFeedback(null);
     load();
   };
 
@@ -141,17 +157,24 @@ export default function ProjectDetail() {
     load();
   };
 
-  const statusMetrics = useMemo(() => data ? [
-    { label: '待处理', value: data.todo_count, filters: { status: 'todo' }, tone: 'slate' },
-    { label: '进行中', value: data.in_progress_count, filters: { status: 'in_progress' }, tone: 'blue' },
-    { label: '已挂起', value: data.paused_count, filters: { status: 'paused' }, tone: 'violet' },
-    ...(testingFeaturesEnabled ? [{ label: '测试中', value: data.testing_active_count, filters: { preset: 'testing_active' }, tone: 'cyan' }] : []),
-    { label: '待审批', value: data.review_count, filters: { status: 'review' }, tone: 'amber' },
-    { label: '已完成', value: data.completed_task_count, filters: { status: 'done,delayed_done' }, tone: 'emerald' },
-    { label: '延期完成', value: data.delayed_done_count, filters: { status: 'delayed_done' }, tone: 'orange' },
-    { label: '已逾期', value: data.overdue_count, filters: { timing: 'overdue' }, tone: 'orange' },
-    { label: '无负责人', value: data.unassigned_count, filters: { assignee: 'unassigned' }, tone: 'red' },
-  ] as const : [], [data]);
+  const taskMetrics = useMemo(() => {
+    if (!data) return [];
+    const metrics: ProjectTaskMetric[] = [
+      { label: '全部开发任务', value: data.dev_task_total, filters: { type: 'dev' }, tone: 'blue' },
+      { label: '全部测试任务', value: data.test_task_total, filters: { type: 'test' }, tone: 'cyan', hint: `共 ${data.test_round_total} 个测试轮次`, testingOnly: true },
+      { label: '待处理', value: data.todo_count, filters: { status: 'todo' }, tone: 'slate' },
+      { label: '进行中', value: data.in_progress_count, filters: { status: 'in_progress' }, tone: 'blue' },
+      { label: '已挂起', value: data.paused_count, filters: { status: 'paused' }, tone: 'violet' },
+      { label: '测试中', value: data.testing_active_count, filters: { preset: 'testing_active' }, tone: 'cyan', testingOnly: true },
+      { label: '待审批', value: data.review_count, filters: { status: 'review' }, tone: 'amber', hint: '由任务负责人所属小组的组长审批' },
+      { label: '已完成', value: data.completed_task_count, filters: { status: 'done,delayed_done' }, tone: 'emerald' },
+      { label: '延期完成', value: data.delayed_done_count, filters: { status: 'delayed_done' }, tone: 'orange' },
+      { label: '已逾期', value: data.overdue_count, filters: { timing: 'overdue' }, tone: 'orange' },
+      { label: '阻断轮次', value: data.blocked_round_count, filters: { type: 'test', blocked: '1' }, tone: 'red', testingOnly: true },
+      { label: '无负责人', value: data.unassigned_count, filters: { assignee: 'unassigned' }, tone: 'red' },
+    ];
+    return testingFeaturesEnabled ? metrics : metrics.filter((metric) => !metric.testingOnly);
+  }, [data]);
 
   if (loading) return <div className="py-24 text-center text-slate-500">加载项目全景中…</div>;
   if (!data) return (
@@ -207,18 +230,11 @@ export default function ProjectDetail() {
           <OverviewMetric icon={<Gauge size={17} />} label="开发完成率" value={`${data.dev_task_completed}/${data.dev_task_total} · ${pct(data.dev_completion_rate)}`} hint="仅统计开发任务" onClick={() => openTasks({ type: 'dev' })} />
         </div>
 
-        <div className={`grid gap-3 sm:grid-cols-2 ${testingFeaturesEnabled ? 'xl:grid-cols-4' : 'xl:grid-cols-3'}`}>
-          <ActionMetric label="全部开发任务" value={data.dev_task_total} hint="统一任务入口" onClick={() => openTasks({ type: 'dev' })} />
-          {testingFeaturesEnabled && <ActionMetric label="全部测试任务" value={data.test_task_total} hint={`共 ${data.test_round_total} 个测试轮次`} onClick={() => openTasks({ type: 'test' })} />}
-          <ActionMetric label="待审批任务" value={data.review_count} hint="由任务负责人所属小组的组长审批" onClick={() => openTasks({ status: 'review' })} />
-          <ActionMetric label="当前风险" value={data.overdue_count + (testingFeaturesEnabled ? data.blocked_round_count : 0)} hint={testingFeaturesEnabled ? `${data.overdue_count} 逾期 · ${data.blocked_round_count} 阻断` : `${data.overdue_count} 逾期`} onClick={() => openTasks({ timing: 'overdue' })} />
-        </div>
-
         <div className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-          <h3 className="text-sm font-semibold text-slate-900 dark:text-white">任务状态分布</h3>
-          <div className={`mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3 ${testingFeaturesEnabled ? 'xl:grid-cols-9' : 'xl:grid-cols-8'}`}>
-            {statusMetrics.map((metric) => (
-              <StatusMetric key={metric.label} {...metric} onClick={() => openTasks(metric.filters)} />
+          <h3 className="text-sm font-semibold text-slate-900 dark:text-white">任务概览</h3>
+          <div className={`mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6 ${testingFeaturesEnabled ? '2xl:grid-cols-12' : 'xl:grid-cols-9'}`}>
+            {taskMetrics.map(({ label, value, tone, hint, filters }) => (
+              <TaskMetric key={label} label={label} value={value} tone={tone} hint={hint} onClick={() => openTasks(filters)} />
             ))}
           </div>
           {testingFeaturesEnabled && <p className="mt-3 text-xs text-slate-500">“测试中”采用组合口径：开发任务处于 testing，加上尚未出结论的在办测试任务。</p>}
@@ -331,24 +347,36 @@ export default function ProjectDetail() {
         </div>
 
         <div className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-          <h3 className="flex items-center gap-2 font-semibold text-slate-900 dark:text-white"><History size={16} /> 项目阶段时间线</h3>
+          <h3 id="project-timeline-title" className="flex items-center gap-2 font-semibold text-slate-900 dark:text-white"><History size={16} /> 项目阶段时间线</h3>
           {timeline.length === 0 ? <div className="py-6 text-sm text-slate-500">暂无阶段事件</div> : (
-            <ol className="mt-4 space-y-3 border-l border-slate-200 pl-5 dark:border-slate-700">
-              {timeline.map((event, index) => (
-                <li key={`${event.event_type}-${event.occurred_at}-${index}`} className="relative">
-                  <span className="absolute -left-[25px] top-1.5 h-2.5 w-2.5 rounded-full bg-brand-500 ring-4 ring-white dark:ring-slate-900" />
-                  <div className="flex flex-wrap items-center gap-x-3"><span className="text-sm font-medium text-slate-900 dark:text-white">{event.title}</span><span className="text-xs text-slate-500">{new Date(event.occurred_at).toLocaleString('zh-CN', { hour12: false })}</span></div>
-                  {event.detail && <div className="mt-0.5 text-xs text-slate-500">{!testingFeaturesEnabled && event.event_type === 'task_submitted' && event.detail === 'testing' ? taskStatusLabel('testing') : event.detail}</div>}
-                </li>
-              ))}
-            </ol>
+            <div
+              role="region"
+              aria-labelledby="project-timeline-title"
+              tabIndex={0}
+              className="mt-4 h-[360px] overflow-y-auto overscroll-y-contain rounded-md py-1 pl-2 pr-3 focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-500"
+            >
+              <ol className="space-y-3 border-l border-slate-200 pl-5 dark:border-slate-700">
+                {timeline.map((event, index) => (
+                  <li key={`${event.event_type}-${event.occurred_at}-${index}`} className="relative">
+                    <span className="absolute -left-[25px] top-1.5 h-2.5 w-2.5 rounded-full bg-brand-500 ring-4 ring-white dark:ring-slate-900" />
+                    <div className="flex flex-wrap items-center gap-x-3"><span className="text-sm font-medium text-slate-900 dark:text-white">{event.title}</span><span className="text-xs text-slate-500">{new Date(event.occurred_at).toLocaleString('zh-CN', { hour12: false })}</span></div>
+                    {event.detail && <div className="mt-0.5 text-xs text-slate-500">{!testingFeaturesEnabled && event.event_type === 'task_submitted' && event.detail === 'testing' ? taskStatusLabel('testing') : event.detail}</div>}
+                  </li>
+                ))}
+              </ol>
+            </div>
           )}
         </div>
       </section>
 
       <Modal title="管理员强制完成项目" open={forceOpen} onClose={() => setForceOpen(false)}>
         <div className="space-y-4">
-          <div className="rounded-xl border border-red-500/25 bg-red-500/10 p-3 text-sm text-red-700 dark:text-red-300"><div className="flex items-center gap-2 font-medium"><AlertTriangle size={16} /> 存在项目完成阻断项</div><p className="mt-1 leading-6">{forceErr}</p></div>
+          {forceFeedback && (
+            <div className="rounded-xl border border-red-500/25 bg-red-500/10 p-3 text-sm text-red-700 dark:text-red-300">
+              <div className="flex items-center gap-2 font-medium"><AlertTriangle size={16} /> {forceFeedback.title}</div>
+              <p className="mt-1 leading-6">{forceFeedback.message}</p>
+            </div>
+          )}
           <div><label className={labelCls}>强制完成原因 <span className="text-red-500">*</span></label><textarea className={`${inputCls} h-28 resize-none`} maxLength={2000} value={forceReason} onChange={(e) => setForceReason(e.target.value)} placeholder="说明异常代办原因；内容会写入项目状态审计。" /></div>
           <div className="flex justify-end gap-3"><button className={btnGhost} onClick={() => setForceOpen(false)}>取消</button><button disabled={!forceReason.trim() || completing} onClick={() => complete(true)} className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-500 disabled:opacity-50"><ShieldAlert size={15} /> {completing ? '提交中…' : '确认强制完成'}</button></div>
         </div>
@@ -378,16 +406,17 @@ function OverviewMetric({ icon, label, value, hint, onClick }: { icon: React.Rea
   return onClick ? <button onClick={onClick} className="rounded-2xl border border-slate-200 bg-white p-4 text-left transition hover:border-brand-400 hover:bg-brand-500/5 dark:border-slate-800 dark:bg-slate-900">{content}</button> : <div className="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">{content}</div>;
 }
 
-function ActionMetric({ label, value, hint, onClick }: { label: string; value: number; hint: string; onClick: () => void }) {
-  return <button onClick={onClick} className="group flex items-center justify-between rounded-2xl border border-slate-200 bg-white p-4 text-left transition hover:border-brand-400 dark:border-slate-800 dark:bg-slate-900"><span><span className="block text-xs text-slate-500">{label}</span><span className="mt-1 block text-2xl font-semibold text-slate-950 dark:text-white">{value}</span><span className="mt-1 block text-[11px] text-slate-500">{hint}</span></span><ChevronRight className="text-slate-400 transition group-hover:translate-x-0.5 group-hover:text-brand-500" size={18} /></button>;
-}
-
-const STATUS_TONE: Record<string, string> = {
+const TASK_METRIC_TONE: Record<string, string> = {
   slate: 'bg-slate-500/10 text-slate-700 dark:text-slate-300', blue: 'bg-blue-500/10 text-blue-700 dark:text-blue-300', violet: 'bg-violet-500/10 text-violet-700 dark:text-violet-300', cyan: 'bg-cyan-500/10 text-cyan-700 dark:text-cyan-300', amber: 'bg-amber-500/10 text-amber-700 dark:text-amber-300', emerald: 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300', orange: 'bg-orange-500/10 text-orange-700 dark:text-orange-300', red: 'bg-red-500/10 text-red-700 dark:text-red-300',
 };
 
-function StatusMetric({ label, value, tone, onClick }: { label: string; value: number; tone: string; onClick: () => void }) {
-  return <button onClick={onClick} className={`rounded-xl px-3 py-2 text-left transition hover:-translate-y-0.5 ${STATUS_TONE[tone]}`}><span className="block truncate text-[11px] opacity-80">{label}</span><span className="mt-1 block text-xl font-semibold">{value}</span></button>;
+function TaskMetric({ label, value, tone, hint, onClick }: TaskMetricData & { onClick: () => void }) {
+  return (
+    <button type="button" title={hint} onClick={onClick} className={`rounded-xl px-3 py-2 text-left transition hover:-translate-y-0.5 ${TASK_METRIC_TONE[tone]}`}>
+      <span className="block text-[11px] opacity-80">{label}</span>
+      <span className="mt-1 block text-xl font-semibold tabular-nums">{value}</span>
+    </button>
+  );
 }
 
 function QualityMetric({ label, value, icon, hint, danger = false, onClick }: { label: string; value: string; icon: React.ReactNode; hint?: string; danger?: boolean; onClick?: () => void }) {

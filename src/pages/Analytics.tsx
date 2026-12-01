@@ -6,7 +6,7 @@ import { taskStatusLabel, testingFeaturesEnabled } from '../lib/testingFeatures'
 import { useAuth } from '../context/AuthContext';
 import PageHeader from '../components/PageHeader';
 import Select from '../components/Select';
-import { taskPlanDays, actualDays, isTaskOverdue, isUnfinished } from '../lib/workload';
+import { taskPlanDays, actualDays, dailyCappedWorkHours, HOURS_PER_PERSON_DAY, isTaskOverdue, isUnfinished } from '../lib/workload';
 import { scopeTasks, defaultScope, taskTeamIds } from '../lib/scope';
 import {
   type Task, type Developer, type Project, type Team, type TaskStatus, type Priority, type WorkSegment, type TestRound,
@@ -34,18 +34,22 @@ const PRIORITY_COLOR: Record<Priority, string> = {
 
 const card = 'rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5';
 const cardTitle = 'mb-4 text-base font-semibold text-slate-900 dark:text-white';
-const efficiencyWeights = { completion: 30, onTime: 25, delivery: 45 };
-const TASK_PAGE_SIZE = 1000;
+const efficiencyWeights = { completion: 30, onTime: 35, delivery: 35 };
+const deliveryWeights = { firstDay: 0.75, additionalDays: 1.5 };
+const personDaysFormat = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 3 });
+const ANALYTICS_PAGE_SIZE = 1000;
 
-async function loadAnalyticsTasks(): Promise<Task[]> {
-  const tasks: Task[] = [];
-  for (let offset = 0; ; offset += TASK_PAGE_SIZE) {
-    const query = supabase.from('tasks').select('*').order('id');
-    if (!testingFeaturesEnabled) query.eq('task_type', 'dev');
-    const { data, error } = await query.range(offset, offset + TASK_PAGE_SIZE - 1);
+type AnalyticsPagedRows = { tasks: Task; task_work_segments: WorkSegment };
+
+async function loadAnalyticsRows<Table extends keyof AnalyticsPagedRows>(table: Table): Promise<AnalyticsPagedRows[Table][]> {
+  const rows: AnalyticsPagedRows[Table][] = [];
+  for (let offset = 0; ; offset += ANALYTICS_PAGE_SIZE) {
+    const query = supabase.from(table).select('*').order('id');
+    if (table === 'tasks' && !testingFeaturesEnabled) query.eq('task_type', 'dev');
+    const { data, error } = await query.range(offset, offset + ANALYTICS_PAGE_SIZE - 1);
     if (error) throw error;
-    tasks.push(...(data as Task[]));
-    if (data.length < TASK_PAGE_SIZE) return tasks;
+    rows.push(...(data as AnalyticsPagedRows[Table][]));
+    if (data.length < ANALYTICS_PAGE_SIZE) return rows;
   }
 }
 
@@ -72,12 +76,12 @@ export default function Analytics() {
     setLoadError(false);
     try {
       const [t, d, p, tm, dt, ws, tr] = await Promise.all([
-        loadAnalyticsTasks(),
+        loadAnalyticsRows('tasks'),
         supabase.from('developers').select('*').eq('is_active', true).order('name'),
         supabase.from('projects').select('*'),
         supabase.from('teams').select('*'),
         supabase.from('developer_teams').select('*'),
-        supabase.from('task_work_segments').select('*'),
+        loadAnalyticsRows('task_work_segments'),
         testingFeaturesEnabled ? supabase.from('test_rounds').select('*') : { data: [] },
       ]);
       setTasks(t);
@@ -85,7 +89,7 @@ export default function Analytics() {
       setProjects((p.data as Project[]) ?? []);
       setTeams((tm.data as Team[]) ?? []);
       setDevTeams((dt.data as DevTeam[]) ?? []);
-      setSegments((ws.data as WorkSegment[]) ?? []);
+      setSegments(ws);
       setTestRounds((tr.data as TestRound[]) ?? []);
     } catch {
       setLoadError(true);
@@ -243,15 +247,21 @@ export default function Analytics() {
 
       let plannedDays = 0;
       let deliveredDays = 0;
+      let missingHours = 0;
       let done = 0;
       let onTime = 0;
       for (const task of mine) {
-        const days = Math.max(1, taskPlanDays(task) ?? 1);
+        const days = Math.max(1, taskPlanDays(task) || 1);
         plannedDays += days;
         if (isUnfinished(task)) continue;
-        deliveredDays += days;
         done++;
         if (task.status === 'done') onTime++;
+        const hours = dailyCappedWorkHours(segsByTask.get(task.id) ?? []);
+        if (hours === 0) missingHours++;
+        const creditedDays = Math.min(days, hours / HOURS_PER_PERSON_DAY);
+        const firstDay = Math.min(1, creditedDays);
+        deliveredDays += firstDay * deliveryWeights.firstDay
+          + (creditedDays - firstDay) * deliveryWeights.additionalDays;
       }
 
       return [{
@@ -262,6 +272,7 @@ export default function Analytics() {
         onTime: done > 0 ? onTime / done : null,
         plannedDays,
         deliveredDays,
+        missingHours,
         invested: actualDays(mine.flatMap((t) => segsByTask.get(t.id) ?? [])),
       }];
     });
@@ -279,7 +290,7 @@ export default function Analytics() {
         + Math.min(member.deliveredDays / deliveryTarget, 1) * efficiencyWeights.delivery,
       rate: Math.round(member.completion * 100),
       onTimeRate: member.onTime == null ? null : Math.round(member.onTime * 100),
-    })).sort((a, b) => b.score - a.score || b.deliveredDays - a.deliveredDays || b.done - a.done);
+    })).sort((a, b) => b.score - a.score || b.deliveredDays - a.deliveredDays);
 
     return { efficiency, deliveryTarget };
   }, [developers, scoped, segsByTask]);
@@ -606,7 +617,9 @@ export default function Analytics() {
         {efficiency.length > 0 && (
           <p className="mb-3 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
             综合分由完成率（{efficiencyWeights.completion}%）、按时率（{efficiencyWeights.onTime}%）和已交付工作量（{efficiencyWeights.delivery}%）加权计算。
-            已交付工作量按已完成任务的计划工期累计，无有效工期按 1 天计。当前交付工作量达到 {deliveryTarget} 天可得该项满分，基准为筛选范围内成员计划工期总量中位数的 2 倍。
+            已完成任务按有效且已结束的工时段计算，每项在同一北京时间自然日最多计 {HOURS_PER_PERSON_DAY} 小时。
+            累计人天以计划工期为上限（缺少计划时上限为 1 人天）。首个人天按 {deliveryWeights.firstDay} 倍计分，超出部分按 {deliveryWeights.additionalDays} 倍计分。缺工时的任务计 0 人天。
+            当前工作量满分基准为 {personDaysFormat.format(deliveryTarget)} 加权人天，即筛选范围内成员计划工期总量中位数的 2 倍。
           </p>
         )}
         {efficiency.length === 0 ? (
@@ -621,7 +634,7 @@ export default function Analytics() {
                   <th scope="col" aria-sort="descending" className="py-2 pr-3 font-medium">综合分</th>
                   <th className="py-2 pr-3 font-medium">完成率</th>
                   <th className="py-2 pr-3 font-medium">按时率</th>
-                  <th className="py-2 pr-3 font-medium">已交付工作量</th>
+                  <th className="py-2 pr-3 font-medium">已交付工作量（加权人天）</th>
                   <th className="py-2 pr-3 font-medium">实际投入</th>
                   <th className="py-2 font-medium">任务</th>
                 </tr>
@@ -667,7 +680,8 @@ export default function Analytics() {
                       )}
                     </td>
                     <td className="whitespace-nowrap py-2.5 pr-3 text-xs text-slate-500 dark:text-slate-400">
-                      {x.deliveredDays} 天
+                      {personDaysFormat.format(x.deliveredDays)} 人天
+                      {x.missingHours > 0 && <div className="mt-0.5 text-slate-500">{x.missingHours} 项缺工时</div>}
                     </td>
                     <td className="py-2.5 pr-3 text-xs text-slate-500 dark:text-slate-400">
                       {x.invested > 0 ? `${x.invested} 天` : '—'}
